@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: Name and tag of the release (e.g. "v4.1.0")
+        type: string
+        required: true
+      draft:
+        description: Indicator of whether or not this release is a draft
+        type: boolean
+        default: false
+      prerelease:
+        description: Indicator of whether or not this is a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+
+  build-linux:
+
+    name: Build Linux
+
+    # Pinned rather than ubuntu-latest: the glibc of the build host becomes the
+    # floor for every application that loads these modules.
+    runs-on: ubuntu-22.04
+
+    steps:
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            libssl-dev \
+            mono-runtime \
+            libmono-system-json-microsoft4.0-cil \
+            libmono-system-data4.0-cil
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DDAQMODULES_LT_STREAMING_ENABLE_TESTS=OFF
+          -DDAQMODULES_LT_STREAMING_ENABLE_EXAMPLE_APP=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      # The openDAQ SDK is built in the same tree and brings its own install
+      # rules and modules along, so select ours by name rather than installing.
+      - name: Collect modules
+        run: |
+          mkdir -p stage
+          find build -name 'libws_stream_*.module.so' -exec cp {} stage/ \;
+          ls -l stage
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules-linux
+          path: stage/*
+          if-no-files-found: error
+
+  build-windows:
+
+    name: Build Windows
+
+    runs-on: windows-2022
+
+    steps:
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G "Visual Studio 17 2022" -A x64
+          -DDAQMODULES_LT_STREAMING_ENABLE_TESTS=OFF
+          -DDAQMODULES_LT_STREAMING_ENABLE_EXAMPLE_APP=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect modules
+        shell: bash
+        run: |
+          mkdir -p stage
+          find build -name 'ws_stream_*.module.dll' -exec cp {} stage/ \;
+          ls -l stage
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules-windows
+          path: stage/*
+          if-no-files-found: error
+
+  release:
+
+    needs: [build-linux, build-windows]
+
+    runs-on: ubuntu-latest
+
+    env:
+      RELEASE_NAME: ${{ inputs.release_name || github.ref_name }}
+
+    steps:
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create archives
+        run: |
+          ( cd artifacts/modules-linux && tar cfJ "$GITHUB_WORKSPACE/lt-streaming-modules-modern-$RELEASE_NAME-x86-64-linux.tar.xz" * )
+          ( cd artifacts/modules-windows && zip -r -9 "$GITHUB_WORKSPACE/lt-streaming-modules-modern-$RELEASE_NAME-x86-64-windows.zip" * )
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ env.RELEASE_NAME }}
+          tag_name: ${{ env.RELEASE_NAME }}
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ inputs.prerelease || false }}
+          files: |
+            lt-streaming-modules-modern-${{ env.RELEASE_NAME }}-x86-64-linux.tar.xz
+            lt-streaming-modules-modern-${{ env.RELEASE_NAME }}-x86-64-windows.zip
